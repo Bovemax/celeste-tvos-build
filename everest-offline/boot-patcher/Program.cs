@@ -31,6 +31,105 @@ static void ReplaceExit(MethodDefinition m,bool rethrow) {
     call.OpCode=OpCodes.Pop; call.Operand=null;
     if(rethrow) InsertAfter(m.Body.GetILProcessor(),call,Instruction.Create(OpCodes.Ldarg_0),Instruction.Create(OpCodes.Throw));
 }
+static void ExpandBranches(MethodDefinition m) {
+    foreach(var i in m.Body.Instructions) i.OpCode=i.OpCode.Code switch {
+        Code.Br_S=>OpCodes.Br, Code.Brfalse_S=>OpCodes.Brfalse, Code.Brtrue_S=>OpCodes.Brtrue,
+        Code.Beq_S=>OpCodes.Beq, Code.Bge_S=>OpCodes.Bge, Code.Bge_Un_S=>OpCodes.Bge_Un,
+        Code.Bgt_S=>OpCodes.Bgt, Code.Bgt_Un_S=>OpCodes.Bgt_Un, Code.Ble_S=>OpCodes.Ble,
+        Code.Ble_Un_S=>OpCodes.Ble_Un, Code.Blt_S=>OpCodes.Blt, Code.Blt_Un_S=>OpCodes.Blt_Un,
+        Code.Bne_Un_S=>OpCodes.Bne_Un, Code.Leave_S=>OpCodes.Leave, _=>i.OpCode
+    };
+}
+static void DropSteamLauncherBranch(MethodDefinition m,string name,int args,bool takeOfflineContinuation) {
+    var call=m.Body.Instructions.Single(i=>Call(i,"Steamworks.SteamAPI",name));
+    var target=(MethodReference)call.Operand;
+    Require(!target.HasThis && target.Parameters.Count==args && target.ReturnType.FullName=="System.Boolean",
+        "Unexpected Steam startup call: "+target.FullName);
+    var branch=call.Next;
+    while(branch!=null && branch.OpCode==OpCodes.Nop) branch=branch.Next;
+    Require(branch!=null && branch.Operand is Instruction &&
+        (branch.OpCode.Code is Code.Brtrue or Code.Brtrue_S or Code.Brfalse or Code.Brfalse_S),
+        "Unrecognized conditional Steam startup block: "+name);
+    // Remove the unsupported desktop initialization/check altogether. Choose
+    // the standalone continuation, not a fake implementation of SteamAPI.
+    bool whenTrue=branch!.OpCode.Code is Code.Brtrue or Code.Brtrue_S;
+    call.OpCode=args==1?OpCodes.Pop:OpCodes.Nop; call.Operand=null;
+    if(whenTrue==takeOfflineContinuation) branch.OpCode=OpCodes.Br;
+    else { branch.OpCode=OpCodes.Nop; branch.Operand=null; }
+}
+static void PatchOfflineServices(ModuleDefinition mod) {
+    var celeste=mod.GetType("Celeste.Celeste");
+    var main=Method(celeste,"orig_Main",1);
+    DropSteamLauncherBranch(main,"RestartAppIfNecessary",1,false);
+    DropSteamLauncherBranch(main,"Init",0,true);
+    var language=main.Body.Instructions.Single(i=>Call(i,"Steamworks.SteamApps","GetCurrentGameLanguage"));
+    var languageMethod=(MethodReference)language.Operand;
+    Require(!languageMethod.HasThis && languageMethod.Parameters.Count==0 &&
+        languageMethod.ReturnType.FullName=="System.String","Unexpected Steam language method");
+    language.OpCode=OpCodes.Ldstr; language.Operand="english";
+    int callbacks=0, gc=0, stats=0;
+    foreach(var m in celeste.Methods.Where(m=>m.HasBody)) {
+        foreach(var i in m.Body.Instructions) {
+            if(i.Operand is not MethodReference mr) continue;
+            if(mr.DeclaringType.FullName=="Steamworks.SteamAPI" && mr.Name is "RunCallbacks" or "Shutdown") {
+                Require(!mr.HasThis && mr.Parameters.Count==0 && mr.ReturnType.FullName=="System.Void","Unexpected Steam service call");
+                i.OpCode=OpCodes.Nop;i.Operand=null;callbacks++;
+            } else if(mr.DeclaringType.FullName=="System.Runtime.GCSettings" && mr.Name=="set_LatencyMode") {
+                Require(!mr.HasThis && mr.Parameters.Count==1 && mr.ReturnType.FullName=="System.Void","Unexpected GC setter");
+                i.OpCode=OpCodes.Pop;i.Operand=null;gc++;
+            }
+        }
+        ExpandBranches(m);
+    }
+    // Disable only the known optional achievements/statistics endpoints. Out
+    // parameters are initialized, reads return unavailable, writes do nothing.
+    var holder=new TypeDefinition("Celeste","TvosOfflineServices",
+        Mono.Cecil.TypeAttributes.NotPublic|Mono.Cecil.TypeAttributes.Abstract|Mono.Cecil.TypeAttributes.Sealed,
+        mod.TypeSystem.Object);
+    mod.Types.Add(holder);
+    var allowed=new HashSet<string>{"GetAchievement","SetAchievement","RequestCurrentStats","RequestGlobalStats",
+        "GetStat","SetStat","GetGlobalStat","StoreStats"};
+    var stubs=new Dictionary<string,MethodDefinition>(StringComparer.Ordinal);
+    foreach(var name in new[]{"Celeste.Achievements","Celeste.Stats"}) {
+        var type=mod.GetType(name);
+        foreach(var m in type.Methods.Where(m=>m.HasBody)) {
+            foreach(var i in m.Body.Instructions) {
+                if(i.Operand is not MethodReference mr || mr.DeclaringType.FullName!="Steamworks.SteamUserStats") continue;
+                Require(allowed.Contains(mr.Name) && !mr.HasThis && !mr.HasGenericParameters,
+                    "Unexpected optional stats endpoint: "+mr.FullName);
+                if(!stubs.TryGetValue(mr.FullName,out var stub)) {
+                    stub=new MethodDefinition("Unavailable"+stubs.Count,
+                        Mono.Cecil.MethodAttributes.Assembly|Mono.Cecil.MethodAttributes.Static,
+                        mod.ImportReference(mr.ReturnType));
+                    foreach(var p in mr.Parameters) stub.Parameters.Add(new ParameterDefinition(mod.ImportReference(p.ParameterType)));
+                    holder.Methods.Add(stub);
+                    var il=stub.Body.GetILProcessor();
+                    foreach(var p in stub.Parameters) if(p.ParameterType is ByReferenceType byref) {
+                        il.Emit(OpCodes.Ldarg,p);il.Emit(OpCodes.Initobj,mod.ImportReference(byref.ElementType));
+                    }
+                    if(stub.ReturnType.FullName!="System.Void") {
+                        Require(stub.ReturnType.FullName=="System.Boolean" || stub.ReturnType.IsValueType,
+                            "Unexpected optional stats return type: "+stub.ReturnType.FullName);
+                        var local=new VariableDefinition(stub.ReturnType);
+                        stub.Body.Variables.Add(local);stub.Body.InitLocals=true;
+                        il.Emit(OpCodes.Ldloca,local);il.Emit(OpCodes.Initobj,stub.ReturnType);il.Emit(OpCodes.Ldloc,local);
+                    }
+                    il.Emit(OpCodes.Ret);
+                    stubs.Add(mr.FullName,stub);
+                }
+                i.OpCode=OpCodes.Call;i.Operand=stub;stats++;
+            }
+            ExpandBranches(m);
+        }
+    }
+    // Previously confirmed physical v9 fix for interpreter access to this nested type.
+    var tile=mod.GetType("Celeste.AnimatedTiles")?.NestedTypes.SingleOrDefault(t=>t.Name=="Tile");
+    if(tile!=null && tile.IsNestedPrivate) {
+        tile.Attributes=(tile.Attributes & ~Mono.Cecil.TypeAttributes.VisibilityMask)|Mono.Cecil.TypeAttributes.NestedPublic;
+        Console.WriteLine("Applied known AnimatedTiles.Tile visibility fix.");
+    }
+    Console.WriteLine($"Standalone startup: removed desktop Steam launch/init/language; callbacks={callbacks}, GC setters={gc}, optional stats endpoints={stats}.");
+}
 static void Patch(AssemblyDefinition game) {
     var mod=game.MainModule;
     var boot=mod.GetType("Celeste.Mod.BOOT");
@@ -80,6 +179,7 @@ static void Patch(AssemblyDefinition game) {
             Code.Bne_Un_S=>OpCodes.Bne_Un, Code.Leave_S=>OpCodes.Leave, _=>i.OpCode
         };
     }
+    PatchOfflineServices(mod);
     Console.WriteLine("Applied host-native resolver, no desktop relaunch, return-to-host diagnostics, writable Everest and save roots.");
 }
 if(args.Length!=2) throw new ArgumentException("Usage: BootPatcher <offline-stage> <new-payload-dir>");
