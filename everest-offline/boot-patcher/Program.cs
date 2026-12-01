@@ -70,7 +70,7 @@ static int PatchGcLatency(ModuleDefinition mod) {
     int count=0;
     foreach(var m in AllMethods(mod)) {
         foreach(var i in m.Body.Instructions.Where(IsGcSetter)) {
-            var mr=(MethodReference)i.Operand;
+            var mr=(MethodReference)i.Operand!;
             Require(i.OpCode==OpCodes.Call && !mr.HasThis && mr.Parameters.Count==1 &&
                 mr.Parameters[0].ParameterType.FullName=="System.Runtime.GCLatencyMode" &&
                 mr.ReturnType.FullName=="System.Void","Unexpected GC setter call: "+m.FullName);
@@ -243,7 +243,7 @@ static void Patch(AssemblyDefinition game) {
     Require(setters.Length==2,"Unexpected PathEverest anchors");
     var eil=eboot.Body.GetILProcessor();
     foreach(var setter in setters) {
-        var target=(MethodReference)setter.Operand;
+        var target=(MethodReference)setter.Operand!;
         setter.OpCode=OpCodes.Pop;setter.Operand=null;
         InsertAfter(eil,setter,Instruction.Create(OpCodes.Ldstr,"EVEREST_TVOS_WORKDIR"),
             Instruction.Create(OpCodes.Call,getEnv),Instruction.Create(OpCodes.Call,target));
@@ -306,7 +306,7 @@ Require(files.Count>=4 && files.Count<95,"Unexpected closure size");
 using var game=AssemblyDefinition.ReadAssembly(files["Celeste"],new ReaderParameters{InMemory=true});
 Patch(game);
 using var fna=AssemblyDefinition.ReadAssembly(files["FNA"],new ReaderParameters{InMemory=true});
-int fnaGc=PatchGcLatency(fna);
+int fnaGc=PatchGcLatency(fna.MainModule);
 var report=new List<string>{"Static audit of patched local payload; not reachability, ABI, or runtime proof.","Optional features disabled for empty-Mods boot only: legacy compatibility hook, Lua, desktop autosplitter."};
 var counts=new Dictionary<string,int>();
 foreach(var kv in files) {
