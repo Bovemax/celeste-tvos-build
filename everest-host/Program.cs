@@ -121,8 +121,8 @@ internal static class Program
         Environment.SetEnvironmentVariable("EVEREST_TMPDIR", Path.Combine(working, "Temp"));
         Environment.SetEnvironmentVariable("EVEREST_NO_ERRORLOG_ON_CRASH", "1");
         Directory.SetCurrentDirectory(working);
-        if (Directory.EnumerateFileSystemEntries(Path.Combine(working, "Mods")).Any())
-            throw new InvalidOperationException("First Everest boot requires an empty Mods directory.");
+        BootOnlyMods.Validate(Path.Combine(working, "Mods"));
+        Console.WriteLine("Boot-only Mods directory validated (Everest configuration permitted).");
     }
 
     private static void VerifyPayload()

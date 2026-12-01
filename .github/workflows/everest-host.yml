@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - 'everest-host/**'
+      - 'everest-host-tests/**'
       - '.github/workflows/everest-host.yml'
 permissions:
   contents: read
@@ -19,6 +20,8 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - name: Run repeat-launch and mod-directory tests
+        run: dotnet run --project everest-host-tests/EverestHostTests.csproj -c Release
       - run: dotnet workload install tvos
       - name: Publish isolated interpreter host
         run: |
