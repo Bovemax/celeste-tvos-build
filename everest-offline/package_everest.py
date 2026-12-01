@@ -85,7 +85,7 @@ def append_payload(ipa, payload):
         if z.testzip() is not None:
             raise ValueError("ZIP integrity check failed")
 
-def package(root, host, native, output, payload_name="everest-boot-v3"):
+def package(root, host, native, output, payload_name="everest-boot-v4"):
     root, host, native, output = [p.resolve() for p in (root, host, native, output)]
     if not re.fullmatch(r"everest-boot-v[0-9]+", payload_name):
         raise ValueError("Invalid payload directory name")
@@ -114,7 +114,7 @@ if __name__ == "__main__":
     p.add_argument("--host", type=pathlib.Path, required=True)
     p.add_argument("--native", type=pathlib.Path, required=True)
     p.add_argument("--output", type=pathlib.Path, required=True)
-    p.add_argument("--payload", default="everest-boot-v3", help="Prepared payload directory name under work4")
+    p.add_argument("--payload", default="everest-boot-v4", help="Prepared payload directory name under work4")
     a = p.parse_args()
     try:
         package(a.root, a.host, a.native, a.output, a.payload)

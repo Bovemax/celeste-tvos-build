@@ -126,6 +126,36 @@ static void Audit(ModuleDefinition mod,List<string> report,Dictionary<string,int
         report.Add($"P/Invoke declaration | {mod.Assembly.Name.Name} | {m.FullName} | {m.PInvokeInfo.Module.Name}!{m.PInvokeInfo.EntryPoint}");
     }
 }
+static void SkipCoreOptionalHooks(ModuleDefinition mod) {
+    // Preserve CoreModule.Load's event subscriptions, log configuration and
+    // housekeeping. Skip only the three optional Lua/legacy-XNA detour installs.
+    var m=Method(mod.GetType("Celeste.Mod.Core.CoreModule"),"Load",0);
+    Require(m.HasBody && !m.IsStatic && m.ReturnType.FullName=="System.Void","Unexpected CoreModule.Load");
+    var ins=m.Body.Instructions;
+    var afterEvent=ins.Single(i=>i.Operand is MethodReference r &&
+        r.Name=="add_OnCreatePauseMenuButtons" && r.ReturnType.FullName=="System.Void");
+    var end=ins.Single(i=>i.OpCode==OpCodes.Stfld && i.Operand is FieldReference f &&
+        f.Name=="legacyXNAGameTickHook" && f.DeclaringType.FullName==m.DeclaringType.FullName);
+    int first=ins.IndexOf(afterEvent)+1,last=ins.IndexOf(end);
+    Require(first>0 && last>=first && last+1<ins.Count,"Unexpected optional hook block");
+    var block=ins.Skip(first).Take(last-first+1).ToHashSet();
+    var hooks=block.Where(i=>i.OpCode==OpCodes.Newobj && i.Operand is MethodReference r &&
+        r.DeclaringType.FullName is "MonoMod.RuntimeDetour.Hook" or "MonoMod.RuntimeDetour.ILHook").ToArray();
+    Require(hooks.Length==3,"Expected exactly three optional runtime hook constructors");
+    var stores=block.Where(i=>i.OpCode==OpCodes.Stfld).Select(i=>((FieldReference)i.Operand!).Name).ToHashSet();
+    Require(stores.SetEquals(new[]{"nluaAssemblyGetTypesHook","nluaObjectTranslatorFindType","legacyXNAGameTickHook"}),"Unexpected stores in optional hook block");
+    // Reject any external branch into the region or EH boundary that would
+    // change control flow. Internal conditional skip may target the end.
+    foreach(var i in ins.Where(i=>!block.Contains(i))) {
+        Require(!(i.Operand is Instruction target && block.Contains(target)) &&
+            !(i.Operand is Instruction[] targets && targets.Any(block.Contains)),"External branch enters optional hook block");
+    }
+    Require(m.Body.ExceptionHandlers.Count==0,"Unexpected exception region in CoreModule.Load");
+    foreach(var i in block) {i.OpCode=OpCodes.Nop;i.Operand=null;}
+    Require(!m.Body.Instructions.Any(i=>i.OpCode==OpCodes.Newobj && i.Operand is MethodReference r &&
+        r.DeclaringType.FullName is "MonoMod.RuntimeDetour.Hook" or "MonoMod.RuntimeDetour.ILHook"),"Core startup hook remains");
+    Console.WriteLine("Boot-only: skipped three optional CoreModule Lua/legacy-XNA hooks; core events retained.");
+}
 static void SelfTest() {
     using var fixture=AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("Fixture",new Version(1,0)),"Fixture",ModuleKind.Dll);
     var mod=fixture.MainModule;
@@ -276,6 +306,7 @@ static void Patch(AssemblyDefinition game) {
     DisableOptional(mod,"Celeste.Mod.Helpers.LegacyMonoMod.LegacyMonoModCompatLayer","Uninitialize","legacy compatibility layer was not initialized");
     DisableOptional(mod,"Celeste.Mod.Everest/LuaLoader","Initialize","native Lua not packaged; Lua mods unavailable");
     DisableOptional(mod,"Celeste.Mod.AutoSplitter","Init","desktop autosplitter memory mapping not required for boot");
+    SkipCoreOptionalHooks(mod);
     Console.WriteLine("Applied host-native resolver, no desktop relaunch, return-to-host diagnostics, writable Everest and save roots.");
 }
 if(args.Length==1 && args[0]=="--self-test") { SelfTest(); return; }
@@ -307,7 +338,7 @@ using var game=AssemblyDefinition.ReadAssembly(files["Celeste"],new ReaderParame
 Patch(game);
 using var fna=AssemblyDefinition.ReadAssembly(files["FNA"],new ReaderParameters{InMemory=true});
 int fnaGc=PatchGcLatency(fna.MainModule);
-var report=new List<string>{"Static audit of patched local payload; not reachability, ABI, or runtime proof.","Optional features disabled for empty-Mods boot only: legacy compatibility hook, Lua, desktop autosplitter."};
+var report=new List<string>{"Static audit of patched local payload; not reachability, ABI, or runtime proof.","Optional features disabled for empty-Mods boot only: legacy compatibility hook, Lua (including CoreModule hooks), legacy-XNA timing hook, desktop autosplitter."};
 var counts=new Dictionary<string,int>();
 foreach(var kv in files) {
     if(kv.Key=="Celeste") Audit(game.MainModule,report,counts);

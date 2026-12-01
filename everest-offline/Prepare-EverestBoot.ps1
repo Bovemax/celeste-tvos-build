@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$Root='C:\CelesteTV', [string]$OutputName='everest-boot-v3')
+param([string]$Root='C:\CelesteTV', [string]$OutputName='everest-boot-v4')
 $ErrorActionPreference='Stop'
 $Root=(Resolve-Path -LiteralPath $Root).Path
 $src=Join-Path $Root 'work4\everest-offline-1.6458.0'
