@@ -22,4 +22,8 @@ jobs:
             (Join-Path $PWD 'everest-offline/Prepare-Everest.ps1'),
             [ref]$tokens, [ref]$errors) | Out-Null
           if ($errors.Count) { $errors | Format-List; throw 'Syntax check failed' }
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PWD 'everest-offline/Prepare-EverestBoot.ps1'),
+            [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count) { $errors | Format-List; throw 'Boot script syntax check failed' }
           Write-Host 'PASS: script syntax only'

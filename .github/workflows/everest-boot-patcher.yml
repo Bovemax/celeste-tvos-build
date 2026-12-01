@@ -20,6 +20,8 @@ jobs:
         with:
           dotnet-version: '8.0.x'
       - run: dotnet build everest-offline/boot-patcher/BootPatcher.csproj -c Release
+      - name: Test recursive GC rewrite using synthetic assembly
+        run: dotnet run --project everest-offline/boot-patcher/BootPatcher.csproj -c Release --no-build -- --self-test
       - name: Confirm no game binaries are needed for compilation
         run: test -f everest-offline/boot-patcher/bin/Release/net8.0/BootPatcher.dll
       - name: Test local payload packaging guards

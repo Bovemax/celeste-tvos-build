@@ -57,6 +57,99 @@ static void DropSteamLauncherBranch(MethodDefinition m,string name,int args,bool
     if(whenTrue==takeOfflineContinuation) branch.OpCode=OpCodes.Br;
     else { branch.OpCode=OpCodes.Nop; branch.Operand=null; }
 }
+static IEnumerable<TypeDefinition> AllTypes(IEnumerable<TypeDefinition> roots) {
+    foreach(var t in roots) {
+        yield return t;
+        foreach(var child in AllTypes(t.NestedTypes)) yield return child;
+    }
+}
+static IEnumerable<MethodDefinition> AllMethods(ModuleDefinition mod) =>
+    AllTypes(mod.Types).SelectMany(t=>t.Methods).Where(m=>m.HasBody);
+static bool IsGcSetter(Instruction i) => Call(i,"System.Runtime.GCSettings","set_LatencyMode");
+static int PatchGcLatency(ModuleDefinition mod) {
+    int count=0;
+    foreach(var m in AllMethods(mod)) {
+        foreach(var i in m.Body.Instructions.Where(IsGcSetter)) {
+            var mr=(MethodReference)i.Operand;
+            Require(i.OpCode==OpCodes.Call && !mr.HasThis && mr.Parameters.Count==1 &&
+                mr.Parameters[0].ParameterType.FullName=="System.Runtime.GCLatencyMode" &&
+                mr.ReturnType.FullName=="System.Void","Unexpected GC setter call: "+m.FullName);
+            i.OpCode=OpCodes.Pop;i.Operand=null;count++;
+            Console.WriteLine("GC default retained: "+m.FullName);
+        }
+    }
+    Require(!AllMethods(mod).Any(m=>m.Body.Instructions.Any(IsGcSetter)),"GC setter remains");
+    return count;
+}
+static void DisableOptional(ModuleDefinition mod,string type,string name,string reason) {
+    var m=Method(mod.GetType(type),name,0);
+    Require(m.ReturnType.FullName=="System.Void","Unexpected optional method: "+m.FullName);
+    Reset(m);
+    var il=m.Body.GetILProcessor();
+    il.Emit(OpCodes.Ldstr,"[tvOS boot-only] Disabled "+type+"."+name+": "+reason);
+    il.Emit(OpCodes.Call,mod.ImportReference(typeof(Console).GetMethod("WriteLine",new[]{typeof(string)})!));
+    il.Emit(OpCodes.Ret);
+}
+static string? Risk(MethodReference r) {
+    string t=r.DeclaringType.FullName,n=r.Name;
+    if(t=="System.Runtime.GCSettings" && n=="set_LatencyMode") return "CONFIRMED GC setter";
+    if(t=="System.GC" && (n.Contains("NoGCRegion")||n.Contains("FullGC"))) return "GC control";
+    if(t.StartsWith("System.Diagnostics.Process",StringComparison.Ordinal)) return "desktop process";
+    if(t=="System.Environment" && n is "Exit" or "FailFast") return "process termination";
+    if(t=="System.Threading.Thread" && n is "SetApartmentState" or "TrySetApartmentState" or "Abort" or "Suspend" or "Resume") return "thread platform";
+    if(t.StartsWith("System.IO.MemoryMappedFiles.",StringComparison.Ordinal)) return "memory mapping";
+    if(t.StartsWith("System.Reflection.Emit.",StringComparison.Ordinal)) return "dynamic IL (not automatically unsupported)";
+    if(t.StartsWith("MonoMod.RuntimeDetour.",StringComparison.Ordinal) && n is ".ctor" or "Apply" or "Add" or "Modify") return "runtime hooks";
+    if(t=="System.Reflection.Assembly" && n=="GetEntryAssembly") return "host entry assembly mismatch";
+    if(t=="System.Reflection.Assembly" && n is "LoadFrom" or "LoadFile" or "Load") return "assembly loading";
+    if(t=="System.Runtime.InteropServices.NativeLibrary" && n is "Load" or "TryLoad") return "native library loading";
+    if(t.StartsWith("Steamworks.",StringComparison.Ordinal) && n!=".ctor") return "Steam service";
+    if(t.StartsWith("Discord.",StringComparison.Ordinal)) return "Discord SDK";
+    if(t.StartsWith("NLua.",StringComparison.Ordinal)||t.StartsWith("KeraLua.",StringComparison.Ordinal)) return "Lua";
+    if(t.StartsWith("System.IO.",StringComparison.Ordinal) && (n.StartsWith("Write",StringComparison.Ordinal)||n.StartsWith("Create",StringComparison.Ordinal)||n is "Move" or "Delete" or "OpenWrite")) return "writable path review";
+    if(t.StartsWith("Microsoft.Win32.Registry",StringComparison.Ordinal)) return "desktop registry";
+    if(t=="System.Console" && n is "ReadKey" or "SetWindowSize" or "SetBufferSize") return "desktop console";
+    return null;
+}
+static void Audit(ModuleDefinition mod,List<string> report,Dictionary<string,int> counts) {
+    foreach(var m in AllMethods(mod)) {
+        foreach(var i in m.Body.Instructions) {
+            if(i.Operand is not MethodReference r) continue;
+            var risk=Risk(r);
+            if(risk==null) continue;
+            counts[risk]=counts.GetValueOrDefault(risk)+1;
+            report.Add($"{risk} | {mod.Assembly.Name.Name} | {m.FullName} | IL_{i.Offset:X4} | {r.FullName}");
+        }
+    }
+    foreach(var m in AllTypes(mod.Types).SelectMany(t=>t.Methods).Where(m=>m.HasPInvokeInfo)) {
+        counts["P/Invoke declaration"]=counts.GetValueOrDefault("P/Invoke declaration")+1;
+        report.Add($"P/Invoke declaration | {mod.Assembly.Name.Name} | {m.FullName} | {m.PInvokeInfo.Module.Name}!{m.PInvokeInfo.EntryPoint}");
+    }
+}
+static void SelfTest() {
+    using var fixture=AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("Fixture",new Version(1,0)),"Fixture",ModuleKind.Dll);
+    var mod=fixture.MainModule;
+    var setter=mod.ImportReference(typeof(System.Runtime.GCSettings).GetProperty("LatencyMode")!.SetMethod!);
+    foreach(var name in new[]{"Celeste","Engine"}) {
+        var type=new TypeDefinition("Fixture",name,Mono.Cecil.TypeAttributes.Public,mod.TypeSystem.Object);
+        mod.Types.Add(type);
+        var nested=new TypeDefinition("","Nested",Mono.Cecil.TypeAttributes.NestedPrivate,mod.TypeSystem.Object);
+        type.NestedTypes.Add(nested);
+        foreach(var t in new[]{type,nested}) {
+            var m=new MethodDefinition("Test",Mono.Cecil.MethodAttributes.Public|Mono.Cecil.MethodAttributes.Static,mod.TypeSystem.Void);
+            t.Methods.Add(m);
+            var il=m.Body.GetILProcessor();
+            il.Emit(OpCodes.Ldc_I4_1);il.Emit(OpCodes.Call,setter);il.Emit(OpCodes.Ret);
+        }
+    }
+    Require(PatchGcLatency(mod)==4,"Expected GC setters in all top-level and nested types");
+    Require(PatchGcLatency(mod)==0,"Unexpected repeated GC change");
+    using var stream=new MemoryStream();fixture.Write(stream);stream.Position=0;
+    using var reread=AssemblyDefinition.ReadAssembly(stream);
+    Require(!AllMethods(reread.MainModule).Any(m=>m.Body.Instructions.Any(IsGcSetter)),"Written fixture still has setter");
+    Require(AllMethods(reread.MainModule).Count(m=>m.Body.Instructions.Any(i=>i.OpCode==OpCodes.Pop))==4,"Stack consumption missing");
+    Console.WriteLine("PASS: recursive GC rewrite, repeat safety and serialized metadata verification");
+}
 static void PatchOfflineServices(ModuleDefinition mod) {
     var celeste=mod.GetType("Celeste.Celeste");
     var main=Method(celeste,"orig_Main",1);
@@ -67,16 +160,13 @@ static void PatchOfflineServices(ModuleDefinition mod) {
     Require(!languageMethod.HasThis && languageMethod.Parameters.Count==0 &&
         languageMethod.ReturnType.FullName=="System.String","Unexpected Steam language method");
     language.OpCode=OpCodes.Ldstr; language.Operand="english";
-    int callbacks=0, gc=0, stats=0;
+    int callbacks=0, stats=0;
     foreach(var m in celeste.Methods.Where(m=>m.HasBody)) {
         foreach(var i in m.Body.Instructions) {
             if(i.Operand is not MethodReference mr) continue;
             if(mr.DeclaringType.FullName=="Steamworks.SteamAPI" && mr.Name is "RunCallbacks" or "Shutdown") {
                 Require(!mr.HasThis && mr.Parameters.Count==0 && mr.ReturnType.FullName=="System.Void","Unexpected Steam service call");
                 i.OpCode=OpCodes.Nop;i.Operand=null;callbacks++;
-            } else if(mr.DeclaringType.FullName=="System.Runtime.GCSettings" && mr.Name=="set_LatencyMode") {
-                Require(!mr.HasThis && mr.Parameters.Count==1 && mr.ReturnType.FullName=="System.Void","Unexpected GC setter");
-                i.OpCode=OpCodes.Pop;i.Operand=null;gc++;
             }
         }
         ExpandBranches(m);
@@ -128,7 +218,7 @@ static void PatchOfflineServices(ModuleDefinition mod) {
         tile.Attributes=(tile.Attributes & ~Mono.Cecil.TypeAttributes.VisibilityMask)|Mono.Cecil.TypeAttributes.NestedPublic;
         Console.WriteLine("Applied known AnimatedTiles.Tile visibility fix.");
     }
-    Console.WriteLine($"Standalone startup: removed desktop Steam launch/init/language; callbacks={callbacks}, GC setters={gc}, optional stats endpoints={stats}.");
+    Console.WriteLine($"Standalone startup: removed desktop Steam launch/init/language; callbacks={callbacks}, optional stats endpoints={stats}.");
 }
 static void Patch(AssemblyDefinition game) {
     var mod=game.MainModule;
@@ -180,8 +270,15 @@ static void Patch(AssemblyDefinition game) {
         };
     }
     PatchOfflineServices(mod);
+    Require(AllMethods(mod).Any(m=>m.DeclaringType.FullName=="Monocle.Engine" && m.Body.Instructions.Any(IsGcSetter)), "Expected physical crash anchor absent");
+    Require(PatchGcLatency(mod)>0,"No GC setters removed");
+    DisableOptional(mod,"Celeste.Mod.Helpers.LegacyMonoMod.LegacyMonoModCompatLayer","Initialize","native detour backend not yet supported; no user mods permitted");
+    DisableOptional(mod,"Celeste.Mod.Helpers.LegacyMonoMod.LegacyMonoModCompatLayer","Uninitialize","legacy compatibility layer was not initialized");
+    DisableOptional(mod,"Celeste.Mod.Everest/LuaLoader","Initialize","native Lua not packaged; Lua mods unavailable");
+    DisableOptional(mod,"Celeste.Mod.AutoSplitter","Init","desktop autosplitter memory mapping not required for boot");
     Console.WriteLine("Applied host-native resolver, no desktop relaunch, return-to-host diagnostics, writable Everest and save roots.");
 }
+if(args.Length==1 && args[0]=="--self-test") { SelfTest(); return; }
 if(args.Length!=2) throw new ArgumentException("Usage: BootPatcher <offline-stage> <new-payload-dir>");
 string src=Path.GetFullPath(args[0]), dst=Path.GetFullPath(args[1]);
 Require(!Directory.Exists(dst)&&!File.Exists(dst),"Choose a new output directory");
@@ -208,16 +305,32 @@ while(pending.TryDequeue(out var name)) {
 Require(files.Count>=4 && files.Count<95,"Unexpected closure size");
 using var game=AssemblyDefinition.ReadAssembly(files["Celeste"],new ReaderParameters{InMemory=true});
 Patch(game);
-// Originals remain untouched; fail closed if any locked anchor differs.
+using var fna=AssemblyDefinition.ReadAssembly(files["FNA"],new ReaderParameters{InMemory=true});
+int fnaGc=PatchGcLatency(fna);
+var report=new List<string>{"Static audit of patched local payload; not reachability, ABI, or runtime proof.","Optional features disabled for empty-Mods boot only: legacy compatibility hook, Lua, desktop autosplitter."};
+var counts=new Dictionary<string,int>();
+foreach(var kv in files) {
+    if(kv.Key=="Celeste") Audit(game.MainModule,report,counts);
+    else if(kv.Key=="FNA") Audit(fna.MainModule,report,counts);
+    else {
+        using var a=AssemblyDefinition.ReadAssembly(kv.Value);
+        Audit(a.MainModule,report,counts);
+    }
+}
+foreach(var kv in counts.OrderBy(kv=>kv.Key)) Console.WriteLine($"AUDIT {kv.Key}: {kv.Value}");
+Require(!counts.ContainsKey("CONFIRMED GC setter"),"An unreviewed GC latency setter remains in the payload");
+ // Originals remain untouched; fail closed if any locked anchor differs.
 Directory.CreateDirectory(dst);
 foreach(var kv in files) {
     string path=Path.Combine(dst,kv.Key+".dll");
-    if(kv.Key=="Celeste") game.Write(path); else File.Copy(kv.Value,path);
+    if(kv.Key=="Celeste") game.Write(path); else if(kv.Key=="FNA" && fnaGc>0) fna.Write(path); else File.Copy(kv.Value,path);
 }
 using(var patched=AssemblyDefinition.ReadAssembly(Path.Combine(dst,"Celeste.dll"))) {
     Require(patched.MainModule.EntryPoint.DeclaringType.FullName=="Celeste.Mod.BOOT","Entry point changed");
     Require(!patched.MainModule.EntryPoint.Body.Instructions.Any(i=>Call(i,"System.Environment","Exit")),"BOOT exit remains");
+    Require(!AllMethods(patched.MainModule).Any(m=>m.Body.Instructions.Any(IsGcSetter)),"Written Celeste still contains GC setter");
 }
+File.WriteAllLines(Path.Combine(dst,"compatibility-audit.txt"),report,new UTF8Encoding(false));
 var manifest=new List<string>{"everest-tvos-boot-v1"};
 foreach(var name in files.Keys) {
     string file=name+".dll";
