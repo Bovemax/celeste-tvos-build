@@ -127,45 +127,87 @@ static void Audit(ModuleDefinition mod,List<string> report,Dictionary<string,int
     }
 }
 static void SkipCoreOptionalHooks(ModuleDefinition mod) {
-    // Preserve CoreModule.Load's event subscriptions, log configuration and
-    // housekeeping. Skip only the three optional Lua/legacy-XNA detour installs.
+    // Match the three constructor signatures observed in the user's v3 audit.
+    // Preserve argument evaluation, branch targets, field stores and all other
+    // CoreModule.Load behavior. Consume exactly the two constructor arguments
+    // and supply null (the optional hook fields' uninitialized state).
     var m=Method(mod.GetType("Celeste.Mod.Core.CoreModule"),"Load",0);
     Require(m.HasBody && !m.IsStatic && m.ReturnType.FullName=="System.Void","Unexpected CoreModule.Load");
-    var ins=m.Body.Instructions;
-    var afterEvent=ins.Single(i=>i.Operand is MethodReference r &&
-        r.Name=="add_OnCreatePauseMenuButtons" && r.ReturnType.FullName=="System.Void");
-    var end=ins.Single(i=>i.OpCode==OpCodes.Stfld && i.Operand is FieldReference f &&
-        f.Name=="legacyXNAGameTickHook" && f.DeclaringType.FullName==m.DeclaringType.FullName);
-    int first=ins.IndexOf(afterEvent)+1,last=ins.IndexOf(end);
-    Require(first>0 && last>=first && last+1<ins.Count,"Unexpected optional hook block");
-    var block=ins.Skip(first).Take(last-first+1).ToHashSet();
-    var hooks=block.Where(i=>i.OpCode==OpCodes.Newobj && i.Operand is MethodReference r &&
+    var hooks=m.Body.Instructions.Where(i=>i.OpCode==OpCodes.Newobj && i.Operand is MethodReference r &&
         r.DeclaringType.FullName is "MonoMod.RuntimeDetour.Hook" or "MonoMod.RuntimeDetour.ILHook").ToArray();
-    Require(hooks.Length==3,"Expected exactly three optional runtime hook constructors");
-    var stores=block.Where(i=>i.OpCode==OpCodes.Stfld).Select(i=>((FieldReference)i.Operand!).Name).ToHashSet();
-    Require(stores.SetEquals(new[]{"nluaAssemblyGetTypesHook","nluaObjectTranslatorFindType","legacyXNAGameTickHook"}),"Unexpected stores in optional hook block");
-    // Reject any external branch into the region or EH boundary that would
-    // change control flow. Internal conditional skip may target the end.
-    foreach(var i in ins.Where(i=>!block.Contains(i))) {
-        Require(!(i.Operand is Instruction target && block.Contains(target)) &&
-            !(i.Operand is Instruction[] targets && targets.Any(block.Contains)),"External branch enters optional hook block");
+    var signatures=hooks.Select(i=>((MethodReference)i.Operand!).FullName).ToArray();
+    const string ilHook="System.Void MonoMod.RuntimeDetour.ILHook::.ctor(System.Reflection.MethodBase,MonoMod.Cil.ILContext/Manipulator)";
+    const string hook="System.Void MonoMod.RuntimeDetour.Hook::.ctor(System.Reflection.MethodBase,System.Delegate)";
+    Require(hooks.Length==3 && signatures.Count(x=>x==ilHook)==1 && signatures.Count(x=>x==hook)==2,
+        "Unexpected CoreModule hook constructors: "+string.Join("; ",signatures));
+    var il=m.Body.GetILProcessor();
+    foreach(var i in hooks) {
+        var ctor=(MethodReference)i.Operand!;
+        Require(ctor.HasThis && ctor.Parameters.Count==2 && !ctor.DeclaringType.IsValueType,
+            "Unexpected hook constructor stack shape: "+ctor.FullName);
+        i.OpCode=OpCodes.Pop; i.Operand=null;
+        InsertAfter(il,i,Instruction.Create(OpCodes.Pop),Instruction.Create(OpCodes.Ldnull));
+        Console.WriteLine("Boot-only: suppressed "+ctor.FullName);
     }
-    // The later log-level foreach has its own finally. Only reject EH
-    // regions overlapping the hook block, not unrelated housekeeping.
-    bool Overlaps(Instruction? start,Instruction? finish) {
-        if(start==null) return false;
-        int a=ins.IndexOf(start),b=finish==null?ins.Count:ins.IndexOf(finish);
-        return a<=last && b>first;
-    }
-    foreach(var eh in m.Body.ExceptionHandlers) {
-        Require(!Overlaps(eh.TryStart,eh.TryEnd) &&
-            !Overlaps(eh.HandlerStart,eh.HandlerEnd) &&
-            !Overlaps(eh.FilterStart,eh.HandlerStart),"Exception region overlaps optional hook block");
-    }
-    foreach(var i in block) {i.OpCode=OpCodes.Nop;i.Operand=null;}
+    ExpandBranches(m);
     Require(!m.Body.Instructions.Any(i=>i.OpCode==OpCodes.Newobj && i.Operand is MethodReference r &&
         r.DeclaringType.FullName is "MonoMod.RuntimeDetour.Hook" or "MonoMod.RuntimeDetour.ILHook"),"Core startup hook remains");
-    Console.WriteLine("Boot-only: skipped three optional CoreModule Lua/legacy-XNA hooks; core events retained.");
+    Console.WriteLine("Boot-only: three optional CoreModule hooks suppressed; core events retained.");
+}
+static void TestCoreOptionalHooks() {
+    using var fixture=AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("HookPatchFixture",new Version(1,0)),"HookPatchFixture",ModuleKind.Dll);
+    var mod=fixture.MainModule;
+    var methodBase=mod.ImportReference(typeof(System.Reflection.MethodBase));
+    var del=mod.ImportReference(typeof(Delegate));
+    var objCtor=mod.ImportReference(typeof(object).GetConstructor(Type.EmptyTypes)!);
+    var errorCtor=mod.ImportReference(typeof(InvalidOperationException).GetConstructor(new[]{typeof(string)})!);
+    var context=new TypeDefinition("MonoMod.Cil","ILContext",Mono.Cecil.TypeAttributes.Public,mod.TypeSystem.Object);
+    mod.Types.Add(context);
+    var manipulator=new TypeDefinition("","Manipulator",Mono.Cecil.TypeAttributes.NestedPublic,mod.TypeSystem.Object);
+    context.NestedTypes.Add(manipulator);
+    MethodDefinition FakeHook(string name,TypeReference argument) {
+        var t=new TypeDefinition("MonoMod.RuntimeDetour",name,Mono.Cecil.TypeAttributes.Public,mod.TypeSystem.Object);
+        mod.Types.Add(t);
+        var ctor=new MethodDefinition(".ctor",Mono.Cecil.MethodAttributes.Public|Mono.Cecil.MethodAttributes.SpecialName|Mono.Cecil.MethodAttributes.RTSpecialName,mod.TypeSystem.Void);
+        t.Methods.Add(ctor);
+        ctor.Parameters.Add(new ParameterDefinition(methodBase));
+        ctor.Parameters.Add(new ParameterDefinition(argument));
+        var il=ctor.Body.GetILProcessor();
+        il.Emit(OpCodes.Ldarg_0);il.Emit(OpCodes.Call,objCtor);
+        il.Emit(OpCodes.Ldstr,"Optional hook constructor should not execute");il.Emit(OpCodes.Newobj,errorCtor);il.Emit(OpCodes.Throw);
+        return ctor;
+    }
+    var hook=FakeHook("Hook",del);
+    var ilHook=FakeHook("ILHook",manipulator);
+    var core=new TypeDefinition("Celeste.Mod.Core","CoreModule",Mono.Cecil.TypeAttributes.Public,mod.TypeSystem.Object);
+    mod.Types.Add(core);
+    var c=new MethodDefinition(".ctor",Mono.Cecil.MethodAttributes.Public|Mono.Cecil.MethodAttributes.SpecialName|Mono.Cecil.MethodAttributes.RTSpecialName,mod.TypeSystem.Void);
+    core.Methods.Add(c);
+    var cil=c.Body.GetILProcessor();cil.Emit(OpCodes.Ldarg_0);cil.Emit(OpCodes.Call,objCtor);cil.Emit(OpCodes.Ret);
+    var marker=new FieldDefinition("Marker",Mono.Cecil.FieldAttributes.Public,mod.TypeSystem.Int32);
+    core.Fields.Add(marker);
+    var m=new MethodDefinition("Load",Mono.Cecil.MethodAttributes.Public,mod.TypeSystem.Void);
+    core.Methods.Add(m);
+    var mil=m.Body.GetILProcessor();
+    mil.Emit(OpCodes.Ldarg_0);mil.Emit(OpCodes.Ldc_I4_1);mil.Emit(OpCodes.Stfld,marker);
+    int index=0;
+    foreach(var ctor in new[]{ilHook,hook,hook}) {
+        var field=new FieldDefinition("DeliberatelyDifferentField"+index++,Mono.Cecil.FieldAttributes.Public,ctor.DeclaringType);
+        core.Fields.Add(field);
+        mil.Emit(OpCodes.Ldarg_0);mil.Emit(OpCodes.Ldnull);mil.Emit(OpCodes.Ldnull);
+        mil.Emit(OpCodes.Newobj,ctor);mil.Emit(OpCodes.Stfld,field);
+    }
+    mil.Emit(OpCodes.Ldarg_0);mil.Emit(OpCodes.Ldc_I4,42);mil.Emit(OpCodes.Stfld,marker);mil.Emit(OpCodes.Ret);
+    SkipCoreOptionalHooks(mod);
+    using var stream=new MemoryStream();fixture.Write(stream);
+    var loaded=System.Reflection.Assembly.Load(stream.ToArray());
+    var type=loaded.GetType("Celeste.Mod.Core.CoreModule",throwOnError:true)!;
+    var instance=Activator.CreateInstance(type)!;
+    type.GetMethod("Load")!.Invoke(instance,null);
+    Require((int)type.GetField("Marker")!.GetValue(instance)! == 42,"Non-hook code did not execute");
+    foreach(var field in type.GetFields().Where(f=>f.Name.StartsWith("DeliberatelyDifferentField",StringComparison.Ordinal)))
+        Require(field.GetValue(instance)==null,"Optional hook field must remain null");
+    Console.WriteLine("PASS: actual constructor signatures, renamed fields, stack behavior and ordinary code execution");
 }
 static void SelfTest() {
     using var fixture=AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("Fixture",new Version(1,0)),"Fixture",ModuleKind.Dll);
@@ -320,7 +362,7 @@ static void Patch(AssemblyDefinition game) {
     SkipCoreOptionalHooks(mod);
     Console.WriteLine("Applied host-native resolver, no desktop relaunch, return-to-host diagnostics, writable Everest and save roots.");
 }
-if(args.Length==1 && args[0]=="--self-test") { SelfTest(); return; }
+if(args.Length==1 && args[0]=="--self-test") { SelfTest(); TestCoreOptionalHooks(); return; }
 if(args.Length!=2) throw new ArgumentException("Usage: BootPatcher <offline-stage> <new-payload-dir>");
 string src=Path.GetFullPath(args[0]), dst=Path.GetFullPath(args[1]);
 Require(!Directory.Exists(dst)&&!File.Exists(dst),"Choose a new output directory");
