@@ -150,7 +150,18 @@ static void SkipCoreOptionalHooks(ModuleDefinition mod) {
         Require(!(i.Operand is Instruction target && block.Contains(target)) &&
             !(i.Operand is Instruction[] targets && targets.Any(block.Contains)),"External branch enters optional hook block");
     }
-    Require(m.Body.ExceptionHandlers.Count==0,"Unexpected exception region in CoreModule.Load");
+    // The later log-level foreach has its own finally. Only reject EH
+    // regions overlapping the hook block, not unrelated housekeeping.
+    bool Overlaps(Instruction? start,Instruction? finish) {
+        if(start==null) return false;
+        int a=ins.IndexOf(start),b=finish==null?ins.Count:ins.IndexOf(finish);
+        return a<=last && b>first;
+    }
+    foreach(var eh in m.Body.ExceptionHandlers) {
+        Require(!Overlaps(eh.TryStart,eh.TryEnd) &&
+            !Overlaps(eh.HandlerStart,eh.HandlerEnd) &&
+            !Overlaps(eh.FilterStart,eh.HandlerStart),"Exception region overlaps optional hook block");
+    }
     foreach(var i in block) {i.OpCode=OpCodes.Nop;i.Operand=null;}
     Require(!m.Body.Instructions.Any(i=>i.OpCode==OpCodes.Newobj && i.Operand is MethodReference r &&
         r.DeclaringType.FullName is "MonoMod.RuntimeDetour.Hook" or "MonoMod.RuntimeDetour.ILHook"),"Core startup hook remains");
